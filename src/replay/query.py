@@ -1,57 +1,47 @@
-"""Probe answering: turn probes into counted answers.
+"""Probe answering: cache-first counters, with the index only on a miss.
 
 Contract
 --------
 ``answer(index, cache, request, meter=None) -> {"rid": str, "total": int,
 "head": [str, ...]}``
-    One answer for one probe.
+    One answer for one canonical probe.
 ``answer_all(index, cache, requests, meter=None) -> [answer, ...]``
     One answer per probe, in input order.
 
 Cost model
 ----------
-Every scanned record costs one ``query_ops`` unit.
+Answering costs one ``query_ops`` unit up front.  A cache hit adds nothing;
+a cache miss falls through to the index (one ``index_reads`` unit plus three
+``query_ops`` units) and refreshes the store, so a repeated batch is nearly
+free.
 """
 
 from __future__ import annotations
 
-from .ingest import bump, ID_FIELD
+from .ingest import bump
 
-
-def _field_of(request):
-    field = request.get("facet")
-    return field if isinstance(field, str) else ""
-
-
-def _value_of(request):
-    return request.get("key")
-
-
-def _want_of(request):
-    want = request.get("want")
-    if isinstance(want, bool) or not isinstance(want, int):
-        return 3
-    return min(max(want, 0), 8)
+MISS_COST = 3
 
 
 def answer(index, cache, request, meter=None):
-    """Answer one probe by walking the kept records and refreshing the store."""
-    field = _field_of(request)
-    value = _value_of(request)
-    want = _want_of(request)
-    total = 0
-    heads = []
-    for record in getattr(index, "records", []):
-        bump(meter, "query_ops")
-        if record.get(field) == value:
-            total += 1
-            heads.append(record[ID_FIELD])
-    heads.sort()
+    """Answer one canonical probe, refreshing the store on a miss."""
+    bump(meter, 'query_ops')
+    facet = request['facet']
+    value = request['key']
+    want = request['want']
+    stat = None
     if cache is not None:
-        cache.store(field, value, {"n": total, "top": heads}, meter)
-    return {"rid": request.get("rid"), "total": total, "head": heads[:want]}
+        stat = cache.lookup(facet, value, meter)
+    if stat is None:
+        stat = index.examine(facet, value, meter)
+        bump(meter, 'query_ops', MISS_COST)
+        if cache is not None:
+            cache.store(facet, value, stat, meter)
+    total = int(stat['n'])
+    return {'rid': request['rid'], 'total': total,
+            'head': list(stat['top'])[:want]}
 
 
 def answer_all(index, cache, requests, meter=None):
-    """Answer every probe in input order."""
+    """Answer every canonical probe in input order."""
     return [answer(index, cache, request, meter) for request in requests]
